@@ -1,237 +1,266 @@
+#if defined(_WIN32)
+    #include <mysql.h> 
+#else
+    #include <mysql/mysql.h> 
+#endif
+
 #include "db.h"
 
 #include <cstdlib>
 #include <iostream>
-#include <libpq-fe.h>
+#include <sstream>
+#include <vector>
 
-static PGconn* koneksi = nullptr;
+static MYSQL* koneksi = nullptr;
 
-// Mengambil nilai environment variable, atau nilai default jika tidak ada.
-static std::string env(const char* nama, const std::string& bawaan) {
-    const char* v = std::getenv(nama);
-    return (v != nullptr) ? std::string(v) : bawaan;
+bool dbTerkoneksi() { return koneksi != nullptr; }
+
+static std::string escape(const std::string& s) {
+    if (!koneksi) return s;
+    std::vector<char> buf(s.size() * 2 + 1);
+    unsigned long len = mysql_real_escape_string(koneksi, buf.data(), s.c_str(), s.size());
+    return std::string(buf.data(), len);
 }
 
-static bool jalankanPerintah(const std::string& sql) {
-    PGresult* r = PQexec(koneksi, sql.c_str());
-    bool ok = (PQresultStatus(r) == PGRES_COMMAND_OK);
-    if (!ok) std::cerr << "[DB ERROR] " << PQerrorMessage(koneksi);
-    PQclear(r);
+static bool jalankan(const std::string& sql) {
+    if (!koneksi) return false;
+    if (mysql_query(koneksi, sql.c_str()) != 0) {
+        std::cerr << "[DB] Query gagal: " << mysql_error(koneksi) << "\n";
+        return false;
+    }
+    return true;
+}
+
+static bool buatTabel() {
+    bool ok = true;
+    ok &= jalankan(
+        "CREATE TABLE IF NOT EXISTS barang_hilang ("
+        "  id INT PRIMARY KEY,"
+        "  nama VARCHAR(100) NOT NULL,"
+        "  kategori VARCHAR(50) NOT NULL,"
+        "  warna VARCHAR(50) NOT NULL,"
+        "  lokasi VARCHAR(100) NOT NULL,"
+        "  tanggal VARCHAR(10) NOT NULL,"
+        "  status VARCHAR(20) NOT NULL,"
+        "  pelapor VARCHAR(100) NOT NULL"
+        ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    ok &= jalankan(
+        "CREATE TABLE IF NOT EXISTS barang_ditemukan ("
+        "  id INT PRIMARY KEY,"
+        "  nama VARCHAR(100) NOT NULL,"
+        "  kategori VARCHAR(50) NOT NULL,"
+        "  warna VARCHAR(50) NOT NULL,"
+        "  lokasi VARCHAR(100) NOT NULL,"
+        "  tanggal VARCHAR(10) NOT NULL,"
+        "  status VARCHAR(20) NOT NULL,"
+        "  pelapor VARCHAR(100) NOT NULL"
+        ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    ok &= jalankan(
+        "CREATE TABLE IF NOT EXISTS antrean_klaim ("
+        "  id INT AUTO_INCREMENT PRIMARY KEY,"
+        "  id_barang INT NOT NULL,"
+        "  nama_pengklaim VARCHAR(100) NOT NULL,"
+        "  dibuat_pada TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+        ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    ok &= jalankan(
+        "CREATE TABLE IF NOT EXISTS riwayat_klaim ("
+        "  id INT AUTO_INCREMENT PRIMARY KEY,"
+        "  id_barang INT NOT NULL,"
+        "  nama_barang VARCHAR(100) NOT NULL,"
+        "  nama_pengklaim VARCHAR(100) NOT NULL,"
+        "  waktu VARCHAR(20) NOT NULL"
+        ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
     return ok;
 }
 
-static void buatTabel() {
-    jalankanPerintah(
-        "CREATE TABLE IF NOT EXISTS barang ("
-        "  id       SERIAL PRIMARY KEY,"
-        "  jenis    VARCHAR(10)  NOT NULL CHECK (jenis IN ('hilang','ditemukan')),"
-        "  nama     VARCHAR(100) NOT NULL,"
-        "  kategori VARCHAR(50)  NOT NULL,"
-        "  warna    VARCHAR(50)  NOT NULL,"
-        "  lokasi   VARCHAR(100) NOT NULL,"
-        "  tanggal  VARCHAR(10)  NOT NULL,"
-        "  status   VARCHAR(20)  NOT NULL,"
-        "  pelapor  VARCHAR(100) NOT NULL"
-        ");");
+bool dbKoneksi(const KonfigDB& cfg) {
+    koneksi = mysql_init(nullptr);
+    if (!koneksi) return false;
 
-    jalankanPerintah(
-        "CREATE TABLE IF NOT EXISTS antrean_klaim ("
-        "  posisi         SERIAL PRIMARY KEY,"
-        "  id_barang      INT NOT NULL REFERENCES barang(id),"
-        "  nama_pengklaim VARCHAR(100) NOT NULL"
-        ");");
-
-    jalankanPerintah(
-        "CREATE TABLE IF NOT EXISTS riwayat_klaim ("
-        "  id             SERIAL PRIMARY KEY,"
-        "  id_barang      INT NOT NULL,"
-        "  nama_barang    VARCHAR(100) NOT NULL,"
-        "  nama_pengklaim VARCHAR(100) NOT NULL,"
-        "  waktu          VARCHAR(20) NOT NULL"
-        ");");
-}
-
-bool dbKoneksi() {
-    std::string conninfo =
-        "host="     + env("FINDIT_DB_HOST", "localhost") +
-        " port="    + env("FINDIT_DB_PORT", "5432") +
-        " dbname="  + env("FINDIT_DB_NAME", "findit_db") +
-        " user="    + env("FINDIT_DB_USER", "findit") +
-        " password=" + env("FINDIT_DB_PASSWORD", "findit123") +
-        " connect_timeout=5";
-
-    koneksi = PQconnectdb(conninfo.c_str());
-    if (PQstatus(koneksi) != CONNECTION_OK) {
-        std::cerr << "[DB ERROR] Gagal terhubung ke PostgreSQL: " << PQerrorMessage(koneksi);
-        PQfinish(koneksi);
+    if (!mysql_real_connect(koneksi, cfg.host.c_str(), cfg.user.c_str(), cfg.pass.c_str(),
+                             nullptr, cfg.port, nullptr, 0)) {
+        std::cerr << "[DB] Tidak bisa konek ke MySQL Laragon: " << mysql_error(koneksi) << "\n";
         koneksi = nullptr;
         return false;
     }
 
-    buatTabel();
+    std::string buatDb = "CREATE DATABASE IF NOT EXISTS " + cfg.nama + " CHARACTER SET utf8mb4";
+    jalankan(buatDb);
+
+    if (mysql_select_db(koneksi, cfg.nama.c_str()) != 0) {
+        std::cerr << "[DB] Tidak bisa memilih database '" << cfg.nama << "': "
+                  << mysql_error(koneksi) << "\n";
+        mysql_close(koneksi);
+        koneksi = nullptr;
+        return false;
+    }
+
+    if (!buatTabel()) {
+        mysql_close(koneksi);
+        koneksi = nullptr;
+        return false;
+    }
     return true;
 }
 
 void dbTutup() {
-    if (koneksi != nullptr) {
-        PQfinish(koneksi);
+    if (koneksi) {
+        mysql_close(koneksi);
         koneksi = nullptr;
     }
 }
 
-bool dbAktif() { return koneksi != nullptr; }
+bool dbMuatBarang(const std::string& tabel, DaftarBarang& d) {
+    if (!koneksi) return false;
+    std::string sql = "SELECT id, nama, kategori, warna, lokasi, tanggal, status, pelapor FROM "
+                       + tabel + " ORDER BY id ASC";
+    if (!jalankan(sql)) return false;
 
-void dbMuatSemua(DaftarBarang& hilang, DaftarBarang& temuan,
-                 AntreanKlaim& antrean, StackRiwayat& riwayat, int& idBerikut) {
-    if (!dbAktif()) return;
+    MYSQL_RES* res = mysql_store_result(koneksi);
+    if (!res) return false;
 
-    int idMaks = 0;
-
-    // --- Barang ---
-    PGresult* r = PQexec(koneksi,
-        "SELECT id, jenis, nama, kategori, warna, lokasi, tanggal, status, pelapor "
-        "FROM barang ORDER BY id;");
-    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
-        int n = PQntuples(r);
-        for (int i = 0; i < n; i++) {
-            Barang b;
-            b.id       = std::atoi(PQgetvalue(r, i, 0));
-            std::string jenis = PQgetvalue(r, i, 1);
-            b.nama     = PQgetvalue(r, i, 2);
-            b.kategori = PQgetvalue(r, i, 3);
-            b.warna    = PQgetvalue(r, i, 4);
-            b.lokasi   = PQgetvalue(r, i, 5);
-            b.tanggal  = PQgetvalue(r, i, 6);
-            b.status   = PQgetvalue(r, i, 7);
-            b.pelapor  = PQgetvalue(r, i, 8);
-
-            if (b.id > idMaks) idMaks = b.id;
-
-            if (jenis == "hilang") {
-                if (!daftarPenuh(hilang)) tambahBarang(hilang, b);
-            } else {
-                if (!daftarPenuh(temuan)) tambahBarang(temuan, b);
-            }
-        }
+    MYSQL_ROW row;
+    while ((row = mysql_fetch_row(res)) != nullptr) {
+        Barang b;
+        b.id       = std::atoi(row[0]);
+        b.nama     = row[1] ? row[1] : "";
+        b.kategori = row[2] ? row[2] : "";
+        b.warna    = row[3] ? row[3] : "";
+        b.lokasi   = row[4] ? row[4] : "";
+        b.tanggal  = row[5] ? row[5] : "";
+        b.status   = row[6] ? row[6] : "";
+        b.pelapor  = row[7] ? row[7] : "";
+        tambahBarang(d, b);
     }
-    PQclear(r);
-    idBerikut = idMaks + 1;
+    mysql_free_result(res);
+    return true;
+}
 
-    // --- Antrean klaim (urut posisi = urutan FIFO) ---
-    r = PQexec(koneksi,
-        "SELECT id_barang, nama_pengklaim FROM antrean_klaim ORDER BY posisi;");
-    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
-        int n = PQntuples(r);
-        for (int i = 0; i < n && !antreanPenuh(antrean); i++) {
-            Klaim k;
-            k.idBarang      = std::atoi(PQgetvalue(r, i, 0));
-            k.namaPengklaim = PQgetvalue(r, i, 1);
-            enqueue(antrean, k);
-        }
+bool dbTambahBarang(const std::string& tabel, const Barang& b) {
+    if (!koneksi) return false;
+    std::ostringstream q;
+    q << "INSERT INTO " << tabel
+      << " (id, nama, kategori, warna, lokasi, tanggal, status, pelapor) VALUES ("
+      << b.id << ", '" << escape(b.nama) << "', '" << escape(b.kategori) << "', '"
+      << escape(b.warna) << "', '" << escape(b.lokasi) << "', '" << escape(b.tanggal) << "', '"
+      << escape(b.status) << "', '" << escape(b.pelapor) << "')";
+    return jalankan(q.str());
+}
+
+bool dbUbahStatusBarang(const std::string& tabel, int id, const std::string& status) {
+    if (!koneksi) return false;
+    std::ostringstream q;
+    q << "UPDATE " << tabel << " SET status = '" << escape(status) << "' WHERE id = " << id;
+    return jalankan(q.str());
+}
+
+int dbIdBerikut() {
+    if (!koneksi) return 1;
+    std::string sql =
+        "SELECT IFNULL(MAX(id), 0) FROM ("
+        "  SELECT id FROM barang_hilang"
+        "  UNION ALL"
+        "  SELECT id FROM barang_ditemukan"
+        ") gabungan";
+    if (!jalankan(sql)) return 1;
+    MYSQL_RES* res = mysql_store_result(koneksi);
+    if (!res) return 1;
+    MYSQL_ROW row = mysql_fetch_row(res);
+    int maksId = row && row[0] ? std::atoi(row[0]) : 0;
+    mysql_free_result(res);
+    return maksId + 1;
+}
+
+bool dbMuatAntrean(AntreanKlaim& q) {
+    if (!koneksi) return false;
+    if (!jalankan("SELECT id_barang, nama_pengklaim FROM antrean_klaim ORDER BY id ASC"))
+        return false;
+    MYSQL_RES* res = mysql_store_result(koneksi);
+    if (!res) return false;
+    MYSQL_ROW row;
+    while ((row = mysql_fetch_row(res)) != nullptr) {
+        Klaim k;
+        k.idBarang = std::atoi(row[0]);
+        k.namaPengklaim = row[1] ? row[1] : "";
+        enqueue(q, k);
     }
-    PQclear(r);
+    mysql_free_result(res);
+    return true;
+}
 
-    // --- Riwayat klaim (urut id = urutan terjadinya, lama -> baru) ---
-    r = PQexec(koneksi,
-        "SELECT id_barang, nama_barang, nama_pengklaim, waktu FROM riwayat_klaim ORDER BY id;");
-    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
-        int n = PQntuples(r);
-        for (int i = 0; i < n && !stackPenuh(riwayat); i++) {
-            Riwayat rw;
-            rw.idBarang      = std::atoi(PQgetvalue(r, i, 0));
-            rw.namaBarang    = PQgetvalue(r, i, 1);
-            rw.namaPengklaim = PQgetvalue(r, i, 2);
-            rw.waktu         = PQgetvalue(r, i, 3);
-            push(riwayat, rw);
-        }
+bool dbEnqueueKlaim(const Klaim& k) {
+    if (!koneksi) return false;
+    std::ostringstream q;
+    q << "INSERT INTO antrean_klaim (id_barang, nama_pengklaim) VALUES ("
+      << k.idBarang << ", '" << escape(k.namaPengklaim) << "')";
+    return jalankan(q.str());
+}
+
+bool dbDequeueKlaim(Klaim& hasil) {
+    if (!koneksi) return false;
+    if (!jalankan("SELECT id, id_barang, nama_pengklaim FROM antrean_klaim ORDER BY id ASC LIMIT 1"))
+        return false;
+    MYSQL_RES* res = mysql_store_result(koneksi);
+    if (!res) return false;
+    MYSQL_ROW row = mysql_fetch_row(res);
+    if (!row) { mysql_free_result(res); return false; }
+
+    int idBaris = std::atoi(row[0]);
+    hasil.idBarang = std::atoi(row[1]);
+    hasil.namaPengklaim = row[2] ? row[2] : "";
+    mysql_free_result(res);
+
+    std::ostringstream hapus;
+    hapus << "DELETE FROM antrean_klaim WHERE id = " << idBaris;
+    return jalankan(hapus.str());
+}
+
+bool dbMuatRiwayat(StackRiwayat& s) {
+    if (!koneksi) return false;
+    if (!jalankan("SELECT id_barang, nama_barang, nama_pengklaim, waktu FROM riwayat_klaim ORDER BY id ASC"))
+        return false;
+    MYSQL_RES* res = mysql_store_result(koneksi);
+    if (!res) return false;
+    MYSQL_ROW row;
+    while ((row = mysql_fetch_row(res)) != nullptr) {
+        Riwayat r;
+        r.idBarang      = std::atoi(row[0]);
+        r.namaBarang    = row[1] ? row[1] : "";
+        r.namaPengklaim = row[2] ? row[2] : "";
+        r.waktu         = row[3] ? row[3] : "";
+        push(s, r);
     }
-    PQclear(r);
+    mysql_free_result(res);
+    return true;
 }
 
-int dbTambahBarang(bool hilang, const Barang& b) {
-    if (!dbAktif()) return -1;
-
-    const char* jenis = hilang ? "hilang" : "ditemukan";
-    const char* params[8] = {
-        jenis, b.nama.c_str(), b.kategori.c_str(), b.warna.c_str(),
-        b.lokasi.c_str(), b.tanggal.c_str(), b.status.c_str(), b.pelapor.c_str()
-    };
-
-    PGresult* r = PQexecParams(koneksi,
-        "INSERT INTO barang (jenis, nama, kategori, warna, lokasi, tanggal, status, pelapor) "
-        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id;",
-        8, nullptr, params, nullptr, nullptr, 0);
-
-    int id = -1;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) {
-        id = std::atoi(PQgetvalue(r, 0, 0));
-    } else {
-        std::cerr << "[DB ERROR] Gagal menyimpan barang: " << PQerrorMessage(koneksi);
-    }
-    PQclear(r);
-    return id;
+bool dbPushRiwayat(const Riwayat& r) {
+    if (!koneksi) return false;
+    std::ostringstream q;
+    q << "INSERT INTO riwayat_klaim (id_barang, nama_barang, nama_pengklaim, waktu) VALUES ("
+      << r.idBarang << ", '" << escape(r.namaBarang) << "', '" << escape(r.namaPengklaim) << "', '"
+      << escape(r.waktu) << "')";
+    return jalankan(q.str());
 }
 
-void dbUbahStatusBarang(int idBarang, const std::string& statusBaru) {
-    if (!dbAktif()) return;
-    std::string idStr = std::to_string(idBarang);
-    const char* params[2] = { statusBaru.c_str(), idStr.c_str() };
-    PGresult* r = PQexecParams(koneksi,
-        "UPDATE barang SET status = $1 WHERE id = $2;",
-        2, nullptr, params, nullptr, nullptr, 0);
-    if (PQresultStatus(r) != PGRES_COMMAND_OK)
-        std::cerr << "[DB ERROR] Gagal mengubah status barang: " << PQerrorMessage(koneksi);
-    PQclear(r);
-}
+bool dbPopRiwayat(Riwayat& hasil) {
+    if (!koneksi) return false;
+    if (!jalankan("SELECT id, id_barang, nama_barang, nama_pengklaim, waktu FROM riwayat_klaim "
+                  "ORDER BY id DESC LIMIT 1"))
+        return false;
+    MYSQL_RES* res = mysql_store_result(koneksi);
+    if (!res) return false;
+    MYSQL_ROW row = mysql_fetch_row(res);
+    if (!row) { mysql_free_result(res); return false; }
 
-void dbTambahAntrean(int idBarang, const std::string& namaPengklaim) {
-    if (!dbAktif()) return;
-    std::string idStr = std::to_string(idBarang);
-    const char* params[2] = { idStr.c_str(), namaPengklaim.c_str() };
-    PGresult* r = PQexecParams(koneksi,
-        "INSERT INTO antrean_klaim (id_barang, nama_pengklaim) VALUES ($1,$2);",
-        2, nullptr, params, nullptr, nullptr, 0);
-    if (PQresultStatus(r) != PGRES_COMMAND_OK)
-        std::cerr << "[DB ERROR] Gagal menambah antrean: " << PQerrorMessage(koneksi);
-    PQclear(r);
-}
+    int idBaris = std::atoi(row[0]);
+    hasil.idBarang      = std::atoi(row[1]);
+    hasil.namaBarang    = row[2] ? row[2] : "";
+    hasil.namaPengklaim = row[3] ? row[3] : "";
+    hasil.waktu         = row[4] ? row[4] : "";
+    mysql_free_result(res);
 
-void dbHapusAntreanTerdepan(int idBarang, const std::string& namaPengklaim) {
-    if (!dbAktif()) return;
-    std::string idStr = std::to_string(idBarang);
-    const char* params[2] = { idStr.c_str(), namaPengklaim.c_str() };
-    PGresult* r = PQexecParams(koneksi,
-        "DELETE FROM antrean_klaim WHERE posisi = ("
-        "  SELECT posisi FROM antrean_klaim"
-        "  WHERE id_barang = $1 AND nama_pengklaim = $2"
-        "  ORDER BY posisi LIMIT 1"
-        ");",
-        2, nullptr, params, nullptr, nullptr, 0);
-    if (PQresultStatus(r) != PGRES_COMMAND_OK)
-        std::cerr << "[DB ERROR] Gagal menghapus antrean: " << PQerrorMessage(koneksi);
-    PQclear(r);
-}
-
-void dbTambahRiwayat(const Riwayat& r_) {
-    if (!dbAktif()) return;
-    std::string idStr = std::to_string(r_.idBarang);
-    const char* params[4] = {
-        idStr.c_str(), r_.namaBarang.c_str(), r_.namaPengklaim.c_str(), r_.waktu.c_str()
-    };
-    PGresult* r = PQexecParams(koneksi,
-        "INSERT INTO riwayat_klaim (id_barang, nama_barang, nama_pengklaim, waktu) "
-        "VALUES ($1,$2,$3,$4);",
-        4, nullptr, params, nullptr, nullptr, 0);
-    if (PQresultStatus(r) != PGRES_COMMAND_OK)
-        std::cerr << "[DB ERROR] Gagal menyimpan riwayat: " << PQerrorMessage(koneksi);
-    PQclear(r);
-}
-
-void dbHapusRiwayatTerakhir() {
-    if (!dbAktif()) return;
-    PGresult* r = PQexec(koneksi,
-        "DELETE FROM riwayat_klaim WHERE id = (SELECT max(id) FROM riwayat_klaim);");
-    if (PQresultStatus(r) != PGRES_COMMAND_OK)
-        std::cerr << "[DB ERROR] Gagal menghapus riwayat: " << PQerrorMessage(koneksi);
-    PQclear(r);
+    std::ostringstream hapus;
+    hapus << "DELETE FROM riwayat_klaim WHERE id = " << idBaris;
+    return jalankan(hapus.str());
 }

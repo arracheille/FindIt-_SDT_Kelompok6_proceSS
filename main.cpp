@@ -3,6 +3,7 @@
 #include <string>
 
 #include "struktur.h"
+#include "db.h"
 
 using namespace std;
 
@@ -93,6 +94,7 @@ void tambahBarangBaru(Aplikasi& app, bool hilang) {
     b.id       = app.idBerikut++;
 
     tambahBarang(daftar, b);
+    if (dbTerkoneksi()) dbTambahBarang(hilang ? "barang_hilang" : "barang_ditemukan", b);
     cout << "\n[OK] Barang berhasil dicatat dengan ID " << formatId(b.id) << ".\n";
 }
 
@@ -152,6 +154,10 @@ void ajukanKlaim(Aplikasi& app) {
     k.namaPengklaim = nama;
     enqueue(app.antrean, k);
     b->status = STATUS_ANTREAN;
+    if (dbTerkoneksi()) {
+        dbEnqueueKlaim(k);
+        dbUbahStatusBarang("barang_ditemukan", b->id, STATUS_ANTREAN);
+    }
     cout << "[OK] " << nama << " masuk antrean nomor " << app.antrean.jumlah << ".\n";
 }
 
@@ -161,6 +167,10 @@ void prosesKlaim(Aplikasi& app) {
     if (!dequeue(app.antrean, k)) {
         cout << "Antrean klaim kosong.\n";
         return;
+    }
+    if (dbTerkoneksi()) {
+        Klaim dariDb;
+        dbDequeueKlaim(dariDb);
     }
     Barang* b = cariById(app.temuan, k.idBarang);
 
@@ -189,13 +199,19 @@ void prosesKlaim(Aplikasi& app) {
             app.antrean.front = (app.antrean.front + MAKS_ANTREAN - 1) % MAKS_ANTREAN;
             app.antrean.data[app.antrean.front] = k;
             app.antrean.jumlah++;
+            if (dbTerkoneksi()) dbEnqueueKlaim(k); 
             return;
         }
         b->status = STATUS_SUDAH;
+        if (dbTerkoneksi()) {
+            dbPushRiwayat(r);
+            dbUbahStatusBarang("barang_ditemukan", b->id, STATUS_SUDAH);
+        }
         cout << "[OK] Klaim disetujui. Barang diserahkan kepada " << k.namaPengklaim << ".\n";
     } else {
         if (!adaAntreanUntuk(app.antrean, b->id))
             b->status = STATUS_BELUM;
+        if (dbTerkoneksi()) dbUbahStatusBarang("barang_ditemukan", b->id, b->status);
         cout << "[DITOLAK] Klaim ditolak karena verifikasi gagal.\n";
     }
 }
@@ -226,9 +242,15 @@ void lihatRiwayat(Aplikasi& app) {
     if (bacaYaTidak("Batalkan klaim terakhir (pop)?")) {
         Riwayat r;
         pop(app.riwayat, r);
+        if (dbTerkoneksi()) {
+            Riwayat dariDb;
+            dbPopRiwayat(dariDb);   
+        }
         Barang* b = cariById(app.temuan, r.idBarang);
-        if (b)
+        if (b) {
             b->status = adaAntreanUntuk(app.antrean, b->id) ? STATUS_ANTREAN : STATUS_BELUM;
+            if (dbTerkoneksi()) dbUbahStatusBarang("barang_ditemukan", b->id, b->status);
+        }
         cout << "[OK] Klaim terakhir (" << r.namaBarang << " - " << r.namaPengklaim
              << ") dibatalkan. Status barang dikembalikan.\n";
     }
@@ -271,7 +293,21 @@ void tampilMenu() {
 int main(int argc, char* argv[]) {
     static Aplikasi app;
 
-    cout << "[INFO] Data hanya tersimpan selama program berjalan.\n";
+    if (dbKoneksi()) {
+        cout << "[INFO] Terkoneksi ke database MySQL (Laragon, database 'findit_db').\n"
+                "       Data akan tersimpan permanen walau program ditutup.\n";
+        dbMuatBarang("barang_hilang", app.hilang);
+        dbMuatBarang("barang_ditemukan", app.temuan);
+        dbMuatAntrean(app.antrean);
+        dbMuatRiwayat(app.riwayat);
+        app.idBerikut = dbIdBerikut();
+    } else {
+        cout << "[PERINGATAN] Tidak bisa konek ke MySQL Laragon -- pastikan Laragon & MySQL "
+                "sedang \"Start\".\n"
+                "             Program tetap jalan, tapi data hanya tersimpan selama program "
+                "berjalan (seperti sebelumnya).\n";
+    }
+
     if (argc > 1 && string(argv[1]) == "--demo") {
         isiDataContoh(app);
         cout << "[INFO] Data contoh dimuat (--demo).\n";
@@ -294,6 +330,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    dbTutup();
     cout << "Terima kasih telah menggunakan Campus Lost & Found.\n";
     return 0;
 }
